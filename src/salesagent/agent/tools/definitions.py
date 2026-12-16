@@ -91,15 +91,22 @@ def get_tool_spec(name: str) -> ToolSpec | None:
 def tool_definitions() -> list[dict[str, object]]:
     """Return fresh JSON-serializable definitions for future function calling."""
     return [
-        {
-            "type": "function",
-            "name": spec.name,
-            "description": spec.description,
-            "parameters": _strict_parameters(spec.argument_model),
-            "strict": True,
-        }
+        function_definition(spec.name, spec.description, spec.argument_model)
         for spec in TOOL_REGISTRY
     ]
+
+
+def function_definition(
+    name: str, description: str, argument_model: type[BaseModel]
+) -> dict[str, object]:
+    """Build a strict function schema without modifying the V1 tool registry."""
+    return {
+        "type": "function",
+        "name": name,
+        "description": description,
+        "parameters": _strict_parameters(argument_model),
+        "strict": True,
+    }
 
 
 def _strict_parameters(argument_model: type[BaseModel]) -> dict[str, object]:

@@ -1,5 +1,6 @@
 """Shopper-turn application service and trace persistence boundary."""
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from time import perf_counter_ns
 from uuid import uuid4
@@ -10,6 +11,7 @@ from salesagent.agent.orchestrator import (
     OrchestrationErrorCode,
     ToolTraceEvidence,
     TraceErrorEvidence,
+    TurnExtension,
 )
 from salesagent.agent.responses_client import ResponseUsage
 from salesagent.api.models import (
@@ -79,7 +81,7 @@ class ChatService:
 
     def __init__(
         self,
-        trace_repository: InMemoryTraceRepository,
+        trace_repository: InMemoryTraceRepository | None,
         orchestrator: AgentOrchestrator,
         recommendation_hydrator: RecommendationHydrator,
         promotion_pricing_service: PromotionPricingService,
@@ -93,35 +95,46 @@ class ChatService:
         self._session_repository = session_repository or InMemorySessionRepository()
         self._constraint_merger = constraint_merger or ConstraintStateMerger()
 
-    def chat(self, request: ChatRequest) -> ChatResponse:
+    def chat(
+        self,
+        request: ChatRequest,
+        *,
+        prepare_turn: Callable[[int], TurnExtension] | None = None,
+    ) -> ChatResponse:
         """Run one stateless model turn and persist its safe trace."""
         started_at = perf_counter_ns()
         session_id = request.session_id or str(uuid4())
         trace_id = str(uuid4())
         with self._session_repository.lease(session_id) as lease:
             snapshot = lease.state
+            extension = (
+                prepare_turn(lease.turn_index) if prepare_turn is not None else None
+            )
             try:
-                result = self._orchestrator.run(request.message, snapshot)
+                result = self._orchestrator.run(
+                    request.message, snapshot, extension=extension
+                )
             except AgentOrchestrationError as error:
-                terminal_error = TraceErrorEvidence(
-                    code=error.code,
-                    message=_TERMINAL_ERROR_MESSAGES[error.code],
-                    tool_call_id=error.tool_call_id,
-                )
-                trace = self._build_trace(
-                    trace_id=trace_id,
-                    session_id=session_id,
-                    turn_index=lease.turn_index,
-                    user_message=request.message,
-                    model=self._orchestrator.model,
-                    prompt_version=self._orchestrator.prompt_version,
-                    usage=error.usage,
-                    tool_evidence=error.tool_calls,
-                    errors=(*error.errors, terminal_error),
-                    started_at=started_at,
-                    resolved_constraints=snapshot.resolved_constraints,
-                )
-                self._trace_repository.store(trace)
+                if self._trace_repository is not None:
+                    terminal_error = TraceErrorEvidence(
+                        code=error.code,
+                        message=_TERMINAL_ERROR_MESSAGES[error.code],
+                        tool_call_id=error.tool_call_id,
+                    )
+                    trace = self._build_trace(
+                        trace_id=trace_id,
+                        session_id=session_id,
+                        turn_index=lease.turn_index,
+                        user_message=request.message,
+                        model=self._orchestrator.model,
+                        prompt_version=self._orchestrator.prompt_version,
+                        usage=error.usage,
+                        tool_evidence=error.tool_calls,
+                        errors=(*error.errors, terminal_error),
+                        started_at=started_at,
+                        resolved_constraints=snapshot.resolved_constraints,
+                    )
+                    self._trace_repository.store(trace)
                 raise ChatServiceError(trace_id=trace_id, code=error.code) from error
 
             merged = self._constraint_merger.merge(
@@ -142,10 +155,6 @@ class ChatService:
             ]
             promotion = self._map_promotion(promotion_pricing.promotion)
             pricing = self._map_pricing(promotion_pricing.pricing)
-            pricing_errors = tuple(
-                TraceErrorEvidence(code=item.code, message=item.message)
-                for item in promotion_pricing.errors
-            )
             message = result.final_text
             quote = promotion_pricing.pricing
             if quote is not None:
@@ -165,23 +174,29 @@ class ChatService:
                 promotion=promotion,
                 pricing=pricing,
             )
-            trace = self._build_trace(
-                trace_id=trace_id,
-                session_id=session_id,
-                turn_index=lease.turn_index,
-                user_message=request.message,
-                model=result.model,
-                prompt_version=result.prompt_version,
-                usage=result.usage,
-                tool_evidence=result.tool_calls,
-                errors=(*result.errors, *pricing_errors),
-                started_at=started_at,
-                hydration=hydration,
-                promotion=promotion,
-                pricing=pricing,
-                resolved_constraints=merged.state,
-                constraint_changes=self._map_changes(snapshot, merged),
-            )
+            if self._trace_repository is not None:
+                pricing_errors = tuple(
+                    TraceErrorEvidence(code=item.code, message=item.message)
+                    for item in promotion_pricing.errors
+                )
+                trace = self._build_trace(
+                    trace_id=trace_id,
+                    session_id=session_id,
+                    turn_index=lease.turn_index,
+                    user_message=request.message,
+                    model=result.model,
+                    prompt_version=result.prompt_version,
+                    usage=result.usage,
+                    tool_evidence=result.tool_calls,
+                    errors=(*result.errors, *pricing_errors),
+                    started_at=started_at,
+                    hydration=hydration,
+                    promotion=promotion,
+                    pricing=pricing,
+                    resolved_constraints=merged.state,
+                    constraint_changes=self._map_changes(snapshot, merged),
+                )
+                self._trace_repository.store(trace)
             committed_state = SessionState(
                 resolved_constraints=merged.state,
                 history=snapshot.history,
@@ -192,7 +207,6 @@ class ChatService:
                     recommended_product_ids=hydration.accepted_product_ids,
                 )
             )
-            self._trace_repository.store(trace)
             lease.commit(committed_state)
             return response
 

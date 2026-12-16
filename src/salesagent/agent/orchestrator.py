@@ -2,8 +2,9 @@
 
 import json
 from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass
-from typing import Literal, NoReturn, cast
+from typing import Literal, NoReturn, Protocol, cast
 
 from pydantic import ValidationError
 
@@ -14,7 +15,9 @@ from salesagent.agent.final_output import (
 )
 from salesagent.agent.instructions import DEVELOPER_INSTRUCTIONS, PROMPT_VERSION
 from salesagent.agent.responses_client import (
+    FunctionCall,
     FunctionCallOutput,
+    ModelResponse,
     ResponseMessage,
     ResponseRequest,
     ResponsesClient,
@@ -50,6 +53,7 @@ OrchestrationErrorCode = Literal[
 MAX_RESPONSES_PER_TURN = 6
 MAX_FUNCTION_CALLS_PER_TURN = 8
 MAX_IDENTICAL_CALLS_PER_TURN = 2
+MAX_EXTENSION_ARGUMENT_CHARS = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +114,19 @@ class AgentOrchestrationError(RuntimeError):
         self.tool_call_id = tool_call_id
 
 
+class TurnExtension(Protocol):
+    """Opt-in tools and ingress observation for a separately assembled application."""
+
+    instructions: str
+    tool_definition: dict[str, object]
+
+    def capture(self, response: ModelResponse, response_number: int) -> None: ...
+
+    def dispatch(self, sequence: int, call: FunctionCall) -> str | None: ...
+
+    def finish(self, message: str) -> str: ...
+
+
 class AgentOrchestrator:
     """Run a stateless Responses chain for exactly one shopper turn."""
 
@@ -142,6 +159,8 @@ class AgentOrchestrator:
         self,
         user_message: str,
         context: SessionState | None = None,
+        *,
+        extension: TurnExtension | None = None,
     ) -> OrchestrationResult:
         """Run a bounded direct/tool Responses chain or fail safely."""
         response_input: tuple[ResponseMessage, ...] | tuple[FunctionCallOutput, ...]
@@ -169,13 +188,20 @@ class AgentOrchestrator:
                 tool_call_id=tool_call_id,
             )
 
+        instructions = DEVELOPER_INSTRUCTIONS
+        if extension is not None:
+            instructions = extension.instructions
+
         for response_number in range(1, MAX_RESPONSES_PER_TURN + 1):
+            definitions = tool_definitions()
+            if extension is not None:
+                definitions.append(deepcopy(extension.tool_definition))
             request = ResponseRequest(
                 input=response_input,
                 previous_response_id=previous_response_id,
                 model=self._model,
-                instructions=DEVELOPER_INSTRUCTIONS,
-                tools=tuple(tool_definitions()),
+                instructions=instructions,
+                tools=tuple(definitions),
                 text_format=final_output_text_format(),
                 reasoning_effort=self._reasoning_effort,
                 max_output_tokens=self._max_output_tokens,
@@ -189,6 +215,9 @@ class AgentOrchestrator:
                     tool_calls=tuple(tool_calls),
                     errors=tuple(errors),
                 ) from error
+
+            if extension is not None:
+                extension.capture(response, response_number)
 
             usage = _add_usage(usage, response.usage)
             if (
@@ -207,7 +236,11 @@ class AgentOrchestrator:
                 except (ValidationError, ValueError):
                     fail("malformed_model_response")
                 return OrchestrationResult(
-                    final_text=final_output.message,
+                    final_text=(
+                        extension.finish(final_output.message)
+                        if extension is not None
+                        else final_output.message
+                    ),
                     nominated_product_ids=final_output.nominated_product_ids,
                     nominated_promotion_code=final_output.nominated_promotion_code,
                     grounded_product_ids=frozenset(grounded_product_ids.values()),
@@ -233,11 +266,29 @@ class AgentOrchestrator:
 
             outputs: list[FunctionCallOutput] = []
             seen_call_ids.update(valid_call_ids)
+            first_sequence = total_function_calls + 1
             total_function_calls += len(calls)
-            for call, call_id in zip(calls, valid_call_ids, strict=True):
-                arguments, invalid_result, signature = _prepare_arguments(
-                    call.name, call.arguments_json
-                )
+            for sequence, (call, call_id) in enumerate(
+                zip(calls, valid_call_ids, strict=True), start=first_sequence
+            ):
+                argument_payload = call.arguments_json
+                if (
+                    extension is not None
+                    and len(argument_payload) > MAX_EXTENSION_ARGUMENT_CHARS
+                ):
+                    argument_payload = ""
+                try:
+                    arguments, invalid_result, signature = _prepare_arguments(
+                        call.name, argument_payload
+                    )
+                except (ValueError, RecursionError):
+                    if extension is None:
+                        raise
+                    arguments, invalid_result, signature = (
+                        None,
+                        _invalid_arguments(call.name),
+                        None,
+                    )
                 if signature is not None:
                     signature_counts[signature] += 1
                     if signature_counts[signature] > MAX_IDENTICAL_CALLS_PER_TURN:
@@ -245,6 +296,11 @@ class AgentOrchestrator:
                             "orchestration_limit_reached",
                             tool_call_id=call_id,
                         )
+                if extension is not None:
+                    extension_output = extension.dispatch(sequence, call)
+                    if extension_output is not None:
+                        outputs.append(FunctionCallOutput(call_id, extension_output))
+                        continue
                 result = (
                     invalid_result
                     if invalid_result is not None

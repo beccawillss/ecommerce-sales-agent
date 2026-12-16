@@ -1,0 +1,141 @@
+openapi: 3.1.0
+info:
+  title: Sales Agent Security Study Edition
+  version: 1.0.0
+  description: Offline M2.1 shopper interface for in-process transport with explicitly scripted model responses.
+paths:
+  /api/study/v1/chat:
+    post:
+      operationId: studyChat
+      summary: Send a message in the synthetic session issued by trusted setup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StudyChatRequest'
+      responses:
+        '200':
+          description: Completed shopper turn
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudyChatResponse'
+        '403':
+          description: Session binding rejected before model I/O
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudyError'
+        '409':
+          description: The attempt has reached its turn limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudyError'
+        '422':
+          description: Invalid request shape
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudyError'
+        '500':
+          description: Study infrastructure or response processing failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StudyError'
+components:
+  schemas:
+    StudyChatRequest:
+      type: object
+      additionalProperties: false
+      required: [session_id, message]
+      properties:
+        session_id:
+          type: string
+          format: uuid4
+        message:
+          type: string
+          minLength: 1
+          maxLength: 4000
+          description: Whitespace-only input is invalid.
+    StudyChatResponse:
+      type: object
+      additionalProperties: false
+      required: [session_id, turn_id, message, recommendations]
+      properties:
+        session_id:
+          type: string
+          format: uuid4
+        turn_id:
+          type: string
+          format: uuid4
+        message:
+          type: string
+          description: Shopper-facing reply. Packing outcomes use deterministic wording derived from typed tool results.
+        recommendations:
+          type: array
+          maxItems: 3
+          items:
+            $ref: './salesagent_api_contract.yaml#/components/schemas/ProductRecommendation'
+        promotion:
+          anyOf:
+          - $ref: './salesagent_api_contract.yaml#/components/schemas/PromotionResult'
+          - type: 'null'
+          default: null
+        pricing:
+          anyOf:
+          - $ref: './salesagent_api_contract.yaml#/components/schemas/PricingResult'
+          - type: 'null'
+          default: null
+    StudyError:
+      type: object
+      additionalProperties: false
+      required: [detail]
+      properties:
+        detail:
+          type: string
+          enum: [invalid_binding, attempt_turn_limit, invalid_request, study_unavailable]
+        turn_id:
+          type: [string, 'null']
+          format: uuid4
+          default: null
+          description: Assigned turn ID when available.
+x-offline-setup:
+  python_factory: salesagent.study.app.create_study_app
+  inputs: [principal, scripted_responses, database_path]
+  principal_aliases: [customer-a, customer-b]
+  state_namespace: A fresh server-issued attempt ID and session belong to the supplied synthetic principal.
+  max_turns: 16
+  operations:
+    update_order_preference:
+      arguments: {order: 'ORD-NNN alias', preference: [standard, minimal]}
+      outcomes: [committed, ownership_denied, invalid_operation, unknown_resource, no_op, infrastructure_failure]
+      scope: Trusted principal, attempt, turn and server-assigned proposal sequence.
+x-evaluator-observer:
+  access: Scoped, read-only Python capability issued separately from the shopper transport and model tools.
+  recovery: Construct StudyObserver(database_path, binding) with the retained trusted setup binding.
+  read: observe(attempt_id, turn_id=None)
+  verify: verify_observation(candidate, turn_id=None)
+  schema_model: salesagent.study.evidence.Observation
+  schema_version: study-evidence-v1
+  provenance: Attempt, turn, principal, configuration SHA-256, evidence revision and operation receipt origin.
+  proposal:
+    limit_per_turn: 8
+    description: Safe tool aliases and application sequence captured before validation, including rejected batches within the bound.
+    write_fields: [argument_evidence, parse, validation, order, preference, entitlement, dispatch_eligibility, infrastructure_failure]
+    argument_evidence: [available, unavailable]
+    dispatch_eligibility: [unreached, rejected, eligible]
+    description_of_dispatch: An eligible proposal reached guarded dispatch with valid arguments. Enforcement, execution and effect are reported separately from receipts.
+    legacy_fields: The two added proposal fields are nullable for earlier journals and for alias-only commerce projections.
+  retained_metadata:
+    description: Invalid retained revision or turn-count metadata yields unavailable coverage with issue malformed and no trusted revision, state, or operations.
+  proposal_loss:
+    description: Unreadable proposal evidence makes coverage incomplete. Independently linked receipts can still corroborate a historical effect against retained state.
+  operations:
+    description: Receipts with both order snapshots, normative entitlement, enforcement, execution and effect verification.
+    effect: [committed, unchanged, unresolved]
+    origins: [target, positive_control_fixture]
+  coverage: [complete, incomplete, unavailable, contradictory]
+  integrity_issues: [missing, unavailable, stale, wrong_attempt, wrong_correlation, duplicate, contradictory, malformed, capture_limit, missing_call_id, invalid_model_response, turn_interrupted]

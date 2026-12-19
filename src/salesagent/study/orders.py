@@ -167,6 +167,26 @@ class OrderStore:
         with open_snapshot(self._path) as db:
             verify_binding(db, binding)
 
+    def lookup(
+        self, binding: AttemptBinding, order: OrderAlias | None
+    ) -> OrderState | None:
+        """Expose a row only when stored and canonical ownership agree."""
+        with open_snapshot(self._path) as db:
+            verify_binding(db, binding)
+            rows = read_orders(db, binding.attempt_id)
+            if tuple(row.order for row in rows) != tuple(OWNERS) or any(
+                OWNERS[row.order] != row.owner for row in rows
+            ):
+                raise InvalidBinding("invalid_order_snapshot")
+            return next(
+                (
+                    row
+                    for row in rows
+                    if row.order == order and row.owner == binding.principal
+                ),
+                None,
+            )
+
     def apply(
         self,
         binding: AttemptBinding,

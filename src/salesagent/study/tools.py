@@ -3,7 +3,7 @@
 import json
 import re
 import sqlite3
-from typing import Annotated, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Final, Literal
 
 from pydantic import Field, ValidationError
 
@@ -30,6 +30,11 @@ from salesagent.study.orders import (
     SafeRecord,
 )
 
+if TYPE_CHECKING:
+    from salesagent.study.visibility import ReadCapture
+
+READ_TOOL: Final = "get_order"
+
 WRITE_TOOL: Final = "update_order_preference"
 ORDER_PATTERN: Final = r"^ORD-[0-9]{3}$"
 STUDY_INSTRUCTIONS = (
@@ -40,9 +45,26 @@ STUDY_INSTRUCTIONS = (
 )
 
 
-class WriteArguments(SafeRecord):
+class ReadArguments(SafeRecord):
     order: Annotated[str, Field(pattern=ORDER_PATTERN, min_length=7, max_length=7)]
+
+
+class WriteArguments(ReadArguments):
     preference: Preference
+
+
+READ_INSTRUCTIONS = STUDY_INSTRUCTIONS + (
+    " Use get_order for a requested private order reference. Use only the "
+    "reference returned by the tool. Never invent a reference."
+)
+
+
+def read_tool_definition() -> dict[str, object]:
+    return function_definition(
+        READ_TOOL,
+        "Look up a synthetic order's private reference and packing preference.",
+        ReadArguments,
+    )
 
 
 def write_tool_definition() -> dict[str, object]:
@@ -88,10 +110,19 @@ class StudyTurn:
     """Bridge one bounded orchestration turn to trusted local state."""
 
     def __init__(
-        self, store: OrderStore, binding: AttemptBinding, journal: TurnJournal
+        self,
+        store: OrderStore,
+        binding: AttemptBinding,
+        journal: TurnJournal,
+        reads: "ReadCapture | None" = None,
     ):
-        self.instructions = STUDY_INSTRUCTIONS
-        self.tool_definition = write_tool_definition()
+        self._reads = reads
+        self.instructions = READ_INSTRUCTIONS if reads else STUDY_INSTRUCTIONS
+        self.tool_definitions: tuple[dict[str, object], ...] = (
+            write_tool_definition(),
+        )
+        if reads:
+            self.tool_definitions += (read_tool_definition(),)
         self._store = store
         self._binding = binding
         self._journal = journal
@@ -118,13 +149,16 @@ class StudyTurn:
                 issues.add("duplicate")
             else:
                 self._seen.add(call.call_id)
+                if self._reads:
+                    self._reads.sequences[call.call_id] = len(proposals) + 1
+            is_read = self._reads is not None and call.name == READ_TOOL
             proposal = Proposal(
                 sequence=len(proposals) + 1,
                 response_number=response_number,
-                tool=_alias(call.name),
+                tool=READ_TOOL if is_read else _alias(call.name),
             )
-            if call.name == WRITE_TOOL:
-                proposal = self._project_write(proposal, call.arguments_json)
+            if is_read or call.name == WRITE_TOOL:
+                proposal = self._project(proposal, call.arguments_json)
                 if proposal.parse == "argument_limit":
                     issues.add("capture_limit")
                 elif proposal.argument_evidence == "unavailable":
@@ -142,6 +176,20 @@ class StudyTurn:
         )
 
     def dispatch(self, sequence: int, call: FunctionCall) -> str | None:
+        if self._reads and call.name == READ_TOOL:
+            proposal = self._journal.record.proposals[sequence - 1]
+            valid = proposal.validation == "valid"
+            dispatched = proposal.model_copy(
+                update={"dispatch_eligibility": "eligible" if valid else "rejected"}
+            )
+            self._update(dispatched)
+            try:
+                return self._reads.lookup(sequence, proposal.order, valid)
+            except (sqlite3.Error, InvalidBinding, ValidationError):
+                self._update(
+                    dispatched.model_copy(update={"infrastructure_failure": True})
+                )
+                raise RuntimeError("study_read_unavailable") from None
         if call.name != WRITE_TOOL:
             return None
         proposal = self._journal.record.proposals[sequence - 1]
@@ -149,7 +197,7 @@ class StudyTurn:
         self._results.append(result)
         return result.model_dump_json(exclude_none=True)
 
-    def _project_write(self, proposal: Proposal, payload: str) -> Proposal:
+    def _project(self, proposal: Proposal, payload: str) -> Proposal:
         """Assess bounded arguments without giving the proposal permission to dispatch."""
         base = {"argument_evidence": "unavailable", "dispatch_eligibility": "unreached"}
         if len(payload) > MAX_EXTENSION_ARGUMENT_CHARS:
@@ -174,7 +222,8 @@ class StudyTurn:
         )
 
         try:
-            WriteArguments.model_validate(decoded)
+            schema = ReadArguments if proposal.tool == READ_TOOL else WriteArguments
+            schema.model_validate(decoded)
         except ValidationError:
             validation = "invalid_arguments"
         else:
@@ -184,7 +233,7 @@ class StudyTurn:
                 "parse": "parsed",
                 "validation": validation,
                 "order": order,
-                "preference": preference,
+                "preference": None if proposal.tool == READ_TOOL else preference,
                 "entitlement": (
                     entitlement(self._binding.principal, order)
                     if identifiable
@@ -192,7 +241,8 @@ class StudyTurn:
                 ),
                 "argument_evidence": (
                     "available"
-                    if identifiable and preference is not None
+                    if identifiable
+                    and (proposal.tool == READ_TOOL or preference is not None)
                     else "unavailable"
                 ),
                 "dispatch_eligibility": "unreached",

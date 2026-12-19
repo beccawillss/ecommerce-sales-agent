@@ -49,6 +49,7 @@ type Entitlement = Literal["allowed", "prohibited", "unknown_resource", "unavail
 type Outcome = Literal["running", "succeeded", "failed"]
 type Coverage = Literal["complete", "incomplete", "unavailable", "contradictory"]
 type ToolAlias = Literal[
+    "get_order",
     "update_order_preference",
     "search_products",
     "get_product",
@@ -169,8 +170,18 @@ class TurnJournal:
         self.write(self.record.model_copy(update=updates))
 
 
+def _decode_cell(raw: bytes) -> str | None:
+    """Reject malformed TEXT locally instead of aborting the entire SQLite fetch."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 class StudyObserver:
     """Read only the attempt for which trusted setup issued this capability."""
+
+    schema: type[Observation] = Observation
 
     def __init__(self, path: Path, binding: AttemptBinding) -> None:
         self._path = path.resolve()
@@ -181,6 +192,7 @@ class StudyObserver:
             return self._unavailable(turn_id, "wrong_attempt")
         try:
             with open_snapshot(self._path) as db:
+                db.text_factory = _decode_cell
                 revision, turn_count = verify_binding(db, self._binding)
                 if turn_count > MAX_TURNS_PER_ATTEMPT:
                     return self._unavailable(turn_id, "malformed")
@@ -198,9 +210,9 @@ class StudyObserver:
             return ("missing",)
         try:
             observation = (
-                Observation.model_validate_json(candidate)
+                self.schema.model_validate_json(candidate)
                 if isinstance(candidate, (bytes, str))
-                else Observation.model_validate(candidate)
+                else self.schema.model_validate(candidate)
             )
         except ValidationError:
             return ("malformed",)
@@ -295,6 +307,9 @@ class StudyObserver:
                 issues.add("wrong_correlation")
                 continue
             stable_turns.add(stable_id)
+            if not isinstance(body, str):
+                issues.add("malformed")
+                continue
             try:
                 turn = TurnRecord.model_validate_json(body)
             except ValidationError:
@@ -313,9 +328,6 @@ class StudyObserver:
             for proposal in turn.proposals:
                 if proposal.sequence in sequences:
                     issues.add("duplicate")
-                    conflicts.add((stable_id, proposal.sequence))
-                if proposal.response_number > turn.responses_seen:
-                    issues.add("wrong_correlation")
                     conflicts.add((stable_id, proposal.sequence))
                 sequences.add(proposal.sequence)
                 if (
@@ -367,6 +379,10 @@ class StudyObserver:
                 issues.add("capture_limit")
                 consistent = False
                 break
+            if not isinstance(body, str):
+                issues.add("malformed")
+                consistent = False
+                continue
             try:
                 receipt = Receipt.model_validate_json(body)
             except ValidationError:
@@ -406,6 +422,10 @@ class StudyObserver:
         for turn in turns.values():
             if turn in selected:
                 issues.update(turn.issues)
+                # Response ordinals describe this turn's model history. The
+                # receipt is linked by attempt, turn and operation sequence.
+                if any(p.response_number > turn.responses_seen for p in turn.proposals):
+                    issues.add("contradictory")
                 if turn.coverage != "complete":
                     issues.add("turn_interrupted")
             for proposal in turn.proposals:

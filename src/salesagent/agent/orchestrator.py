@@ -118,7 +118,7 @@ class TurnExtension(Protocol):
     """Opt-in tools and ingress observation for a separately assembled application."""
 
     instructions: str
-    tool_definition: dict[str, object]
+    tool_definitions: tuple[dict[str, object], ...]
 
     def capture(self, response: ModelResponse, response_number: int) -> None: ...
 
@@ -195,7 +195,7 @@ class AgentOrchestrator:
         for response_number in range(1, MAX_RESPONSES_PER_TURN + 1):
             definitions = tool_definitions()
             if extension is not None:
-                definitions.append(deepcopy(extension.tool_definition))
+                definitions.extend(deepcopy(extension.tool_definitions))
             request = ResponseRequest(
                 input=response_input,
                 previous_response_id=previous_response_id,

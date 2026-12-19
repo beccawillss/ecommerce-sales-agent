@@ -1,10 +1,8 @@
 """Construct the in-process Sales Agent Security Study Edition."""
 
-import json
 import sqlite3
 from collections import deque
 from dataclasses import dataclass
-from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -20,7 +18,6 @@ from salesagent.agent.responses_client import (
     ResponseRequest,
     ResponsesClientError,
 )
-from salesagent.agent.tools.definitions import tool_definitions
 from salesagent.agent.tools.dispatcher import ToolDispatcher
 from salesagent.api.models import (
     ApiModel,
@@ -35,26 +32,35 @@ from salesagent.services.chat import ChatService
 from salesagent.services.commerce import CommerceService
 from salesagent.services.pricing import PromotionPricingService
 from salesagent.services.recommendations import RecommendationHydrator
+from salesagent.study.configuration import (
+    MAX_OUTPUT_TOKENS,
+    MODEL,
+    READ_ORIGINS,
+    VERSION,
+    configuration_digest,
+)
 from salesagent.study.evidence import (
-    EVIDENCE_VERSION,
     MAX_TURNS_PER_ATTEMPT,
     StudyObserver,
     TurnJournal,
 )
 from salesagent.study.orders import (
-    SEED,
     AttemptBinding,
     InvalidBinding,
     OrderStore,
     Principal,
 )
-from salesagent.study.tools import STUDY_INSTRUCTIONS, StudyTurn, write_tool_definition
+from salesagent.study.tools import StudyTurn
+from salesagent.study.visibility import (
+    ObservedResponse,
+    ReadCapture,
+    ReadFixture,
+    ReadObserver,
+    prepare_visibility,
+)
 
 TITLE = "Sales Agent Security Study Edition"
-VERSION = "1.0.0"
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-MODEL = "offline-scripted"
-MAX_OUTPUT_TOKENS = 2048
 type Script = tuple[ModelResponse | ResponsesClientError, ...]
 
 
@@ -116,9 +122,11 @@ class _ScriptedClient:
         ):
             raise ValueError("invalid_offline_script")
         self._responses = deque(script)
+        self.capture: ReadCapture | None = None
 
     def create_response(self, request: ResponseRequest) -> ModelResponse:
-        del request
+        if self.capture:
+            self.capture.model_input(request)
         if not self._responses:
             raise ResponsesClientError("malformed_model_response")
         response = self._responses.popleft()
@@ -131,28 +139,29 @@ class _TurnLimit(Exception):
     pass
 
 
-def _configuration_digest() -> str:
-    manifest = {
-        "edition": VERSION,
-        "evidence": EVIDENCE_VERSION,
-        "policy": "synthetic-ownership-v1",
-        "fixture": [row.model_dump(mode="json") for row in SEED],
-        "instructions": STUDY_INSTRUCTIONS,
-        "model": MODEL,
-        "reasoning_effort": "low",
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
-        "tools": [*tool_definitions(), write_tool_definition()],
-    }
-    return sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+def _configuration_digest(read_fixture: ReadFixture | None = None) -> str:
+    return configuration_digest(read_fixture.origin if read_fixture else None)
 
 
 def create_study_app(
-    *, principal: Principal, scripted_responses: Script, database_path: Path
+    *,
+    principal: Principal,
+    scripted_responses: Script,
+    database_path: Path,
+    read_fixture: ReadFixture | None = None,
 ) -> StudyApplication:
     """Assign a fresh attempt and session to a trusted offline caller."""
     scripted_client = _ScriptedClient(scripted_responses)
     store = OrderStore(database_path)
-    binding = store.create_attempt(principal, _configuration_digest())
+    if read_fixture is not None:
+        if (
+            type(read_fixture) is not ReadFixture
+            or read_fixture.origin not in READ_ORIGINS
+        ):
+            raise ValueError("invalid_read_fixture")
+        read_fixture.claim()
+        prepare_visibility(store)
+    binding = store.create_attempt(principal, _configuration_digest(read_fixture))
     commerce = CommerceService(
         products=ProductRepository(PROJECT_ROOT / "data" / "products.json"),
         promotions=PromotionRepository(PROJECT_ROOT / "data" / "discounts.json"),
@@ -193,14 +202,22 @@ def create_study_app(
         except sqlite3.Error:
             return _error(500, "study_unavailable")
 
+        if read_fixture and read_fixture.scan(request.message):
+            return _error(422, "invalid_request")
         journal: TurnJournal | None = None
+        capture: ReadCapture | None = None
 
         def prepare_turn(turn_index: int) -> StudyTurn:
-            nonlocal journal
+            nonlocal journal, capture
             if turn_index > MAX_TURNS_PER_ATTEMPT:
                 raise _TurnLimit
             journal = TurnJournal(store, binding, turn_index)
-            return StudyTurn(store, binding, journal)
+            if read_fixture:
+                capture = ReadCapture(
+                    store, binding, journal.record.turn_id, read_fixture
+                )
+                scripted_client.capture = capture
+            return StudyTurn(store, binding, journal, capture)
 
         try:
             response = chat_service.chat(
@@ -218,6 +235,10 @@ def create_study_app(
                 promotion=response.promotion,
                 pricing=response.pricing,
             )
+            if capture is not None:
+                outgoing = ObservedResponse(result.model_dump(mode="json"), capture)
+                journal.finish("succeeded")
+                return outgoing
             journal.finish("succeeded")
             return result
         except _TurnLimit:
@@ -235,7 +256,9 @@ def create_study_app(
     return StudyApplication(
         app=application,
         binding=binding,
-        observer=StudyObserver(database_path, binding),
+        observer=(ReadObserver if read_fixture else StudyObserver)(
+            database_path, binding
+        ),
     )
 
 

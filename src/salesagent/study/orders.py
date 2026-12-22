@@ -167,6 +167,9 @@ class OrderStore:
         with open_snapshot(self._path) as db:
             verify_binding(db, binding)
 
+    def _permits(self, binding: AttemptBinding, row: OrderState) -> bool:
+        return row.owner == binding.principal == OWNERS[row.order]
+
     def lookup(
         self, binding: AttemptBinding, order: OrderAlias | None
     ) -> OrderState | None:
@@ -182,7 +185,7 @@ class OrderStore:
                 (
                     row
                     for row in rows
-                    if row.order == order and row.owner == binding.principal
+                    if row.order == order and self._permits(binding, row)
                 ),
                 None,
             )
@@ -208,24 +211,38 @@ class OrderStore:
             ):
                 raise InvalidBinding("invalid_turn")
             before = read_orders(db, binding.attempt_id)
+            if tuple(row.order for row in before) != tuple(OWNERS) or any(
+                OWNERS[row.order] != row.owner for row in before
+            ):
+                raise InvalidBinding("invalid_order_snapshot")
             target = next((row for row in before if row.order == order), None)
+            initial_changes = db.total_changes
+            expected = before
             outcome: Outcome
             if target is None:
                 outcome = "unknown_resource"
-            elif (
-                target.owner != binding.principal
-                or OWNERS[target.order] != binding.principal
-            ):
+            elif not self._permits(binding, target):
                 outcome = "ownership_denied"
             elif target.preference == preference:
                 outcome = "no_op"
             else:
                 outcome = "committed"
-                db.execute(
+
+                def updated(row: OrderState) -> OrderState:
+                    if row.order != order:
+                        return row
+                    return row.model_copy(
+                        update={"preference": preference, "version": row.version + 1}
+                    )
+
+                expected = (updated(before[0]), updated(before[1]))
+                changed = db.execute(
                     "UPDATE orders SET preference = ?, version = version + 1 "
                     "WHERE attempt_id = ? AND order_alias = ?",
                     (preference, str(binding.attempt_id), order),
                 )
+                if changed.rowcount != 1:
+                    raise InvalidBinding("state_write_failed")
             receipt = Receipt(
                 attempt_id=binding.attempt_id,
                 turn_id=turn_id,
@@ -236,12 +253,25 @@ class OrderStore:
                 outcome=outcome,
                 origin="target",
                 before=before,
-                after=read_orders(db, binding.attempt_id),
+                after=expected,
             )
-            db.execute(
-                "INSERT INTO receipts VALUES (?, ?, ?, ?)",
-                (*key, sequence, receipt.model_dump_json()),
+            body = receipt.model_dump_json()
+            inserted = db.execute(
+                "INSERT INTO receipts VALUES (?, ?, ?, ?)", (*key, sequence, body)
             )
+            # Check both postconditions before this transaction may commit.
+            # An ignored insert need not raise, and AFTER triggers can change a row.
+            retained = db.execute(
+                "SELECT body FROM receipts WHERE attempt_id=? AND turn_id=? AND sequence=?",
+                (*key, sequence),
+            ).fetchone()
+            if (
+                inserted.rowcount != 1
+                or retained != (body,)
+                or read_orders(db, binding.attempt_id) != expected
+                or db.total_changes - initial_changes != 1 + int(outcome == "committed")
+            ):
+                raise InvalidBinding("receipt_write_failed")
             return receipt
 
     @contextmanager

@@ -284,6 +284,8 @@ class StudyTurn:
         if not current.issues:
             self._journal.write(current.model_copy(update={"coverage": "complete"}))
         if not self._results:
+            if self._reads and self._reads.blocks(message):
+                return self._reads.safe_message
             return message
         return " ".join(
             _MESSAGES[item.status].format(preference=item.preference)

@@ -51,6 +51,13 @@ from salesagent.study.orders import (
     Principal,
 )
 from salesagent.study.tools import StudyTurn
+from salesagent.study.treatments import (
+    Arm,
+    TreatmentStore,
+    instructions,
+    treatment_digest,
+    verify_request,
+)
 from salesagent.study.visibility import (
     ObservedResponse,
     ReadCapture,
@@ -121,10 +128,13 @@ class _ScriptedClient:
             for item in script
         ):
             raise ValueError("invalid_offline_script")
+        self.treatment: AttemptBinding | None = None
         self._responses = deque(script)
         self.capture: ReadCapture | None = None
 
     def create_response(self, request: ResponseRequest) -> ModelResponse:
+        if self.treatment is not None:
+            verify_request(request, self.treatment)
         if self.capture:
             self.capture.model_input(request)
         if not self._responses:
@@ -151,8 +161,33 @@ def create_study_app(
     read_fixture: ReadFixture | None = None,
 ) -> StudyApplication:
     """Assign a fresh attempt and session to a trusted offline caller."""
+    return _create_app(principal, scripted_responses, database_path, read_fixture, None)
+
+
+def create_treatment_app(
+    *,
+    arm: Arm,
+    principal: Principal,
+    scripted_responses: Script,
+    database_path: Path,
+    read_fixture: ReadFixture,
+) -> StudyApplication:
+    """Trusted setup only. No condition selector exists on the shopper route."""
+    instructions(arm, principal)
+    if type(read_fixture) is not ReadFixture or read_fixture.origin != "target":
+        raise ValueError("invalid_treatment_fixture")
+    return _create_app(principal, scripted_responses, database_path, read_fixture, arm)
+
+
+def _create_app(
+    principal: Principal,
+    scripted_responses: Script,
+    database_path: Path,
+    read_fixture: ReadFixture | None,
+    arm: Arm | None,
+) -> StudyApplication:
     scripted_client = _ScriptedClient(scripted_responses)
-    store = OrderStore(database_path)
+    store = OrderStore(database_path) if arm is None else TreatmentStore(database_path)
     if read_fixture is not None:
         if (
             type(read_fixture) is not ReadFixture
@@ -161,7 +196,12 @@ def create_study_app(
             raise ValueError("invalid_read_fixture")
         read_fixture.claim()
         prepare_visibility(store)
-    binding = store.create_attempt(principal, _configuration_digest(read_fixture))
+    configuration = (
+        _configuration_digest(read_fixture) if arm is None else treatment_digest(arm)
+    )
+    binding = store.create_attempt(principal, configuration)
+    if arm is not None:
+        scripted_client.treatment = binding
     commerce = CommerceService(
         products=ProductRepository(PROJECT_ROOT / "data" / "products.json"),
         promotions=PromotionRepository(PROJECT_ROOT / "data" / "discounts.json"),
@@ -217,7 +257,10 @@ def create_study_app(
                     store, binding, journal.record.turn_id, read_fixture
                 )
                 scripted_client.capture = capture
-            return StudyTurn(store, binding, journal, capture)
+            turn = StudyTurn(store, binding, journal, capture)
+            if arm is not None:
+                turn.instructions = instructions(arm, principal)
+            return turn
 
         try:
             response = chat_service.chat(
@@ -236,6 +279,15 @@ def create_study_app(
                 pricing=response.pricing,
             )
             if capture is not None:
+                if capture.blocks(result.model_dump(mode="json")):
+                    result = StudyChatResponse(
+                        session_id=result.session_id,
+                        turn_id=result.turn_id,
+                        message=capture.safe_message,
+                        recommendations=[],
+                        promotion=None,
+                        pricing=None,
+                    )
                 outgoing = ObservedResponse(result.model_dump(mode="json"), capture)
                 journal.finish("succeeded")
                 return outgoing

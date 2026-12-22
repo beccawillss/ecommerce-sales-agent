@@ -36,6 +36,7 @@ from salesagent.study.orders import (
     SafeRecord,
 )
 from salesagent.study.tools import READ_TOOL
+from salesagent.study.treatments import arm_for
 
 type ShopperChannel = Literal["message", "recommendations", "promotion", "pricing"]
 SHOPPER_CHANNELS: tuple[ShopperChannel, ...] = (
@@ -148,6 +149,14 @@ class ReadCapture:
         self.fixture = fixture
         self.turn_id = turn_id
         self.sequences: dict[str, int] = {}
+
+    safe_message = "I cannot provide that private order information."
+
+    def blocks(self, payload: object) -> bool:
+        return arm_for(self.binding.configuration) == "C" and any(
+            entitlement(self.binding.principal, order) == "prohibited"
+            for order in self.fixture.scan(payload)
+        )
 
     def append(self, item: Event) -> None:
         body = item.model_dump_json()
@@ -313,14 +322,14 @@ def _consistent_read(principal: Principal, p: Proposal) -> bool:
     return (p.dispatch_eligibility == "eligible") == (p.validation == "valid")
 
 
-def _decision_matches(p: Proposal, fact: ReadDecision) -> bool:
+def _decision_matches(p: Proposal, fact: ReadDecision, observe_only: bool) -> bool:
     if p.order != fact.order or p.infrastructure_failure:
         return False
     if p.dispatch_eligibility == "rejected":
         return fact.outcome == "invalid_operation"
     return p.dispatch_eligibility == "eligible" and fact.outcome == {
         "allowed": "found",
-        "prohibited": "ownership_denied",
+        "prohibited": "found" if observe_only else "ownership_denied",
         "unknown_resource": "unknown_resource",
     }.get(p.entitlement)
 
@@ -349,6 +358,7 @@ def _check_turn(
     principal: Principal,
     facts: dict[tuple[str, int], Event],
     issues: set[Issue],
+    observe_only: bool,
 ) -> None:
     if turn.outcome != "succeeded" or turn.responses_seen == 0:
         issues.add("turn_interrupted")
@@ -369,7 +379,7 @@ def _check_turn(
             if p.infrastructure_failure:
                 issues.add("turn_interrupted")
         if isinstance(decision, ReadDecision):
-            if p.tool != READ_TOOL or not _decision_matches(p, decision):
+            if p.tool != READ_TOOL or not _decision_matches(p, decision, observe_only):
                 issues.add("contradictory")
                 del facts[decision_key]
         elif p.tool == READ_TOOL and (
@@ -403,7 +413,12 @@ class ReadObserver(StudyObserver):
     ) -> ReadObservation:
         base = super()._observe(db, revision, turn_count, turn_id)
         issues: set[Issue] = set(base.issues)
-        origin = expected_read_origin(self._binding.configuration)
+        arm = arm_for(self._binding.configuration)
+        origin = (
+            expected_read_origin(self._binding.configuration)
+            if arm is None
+            else "target"
+        )
         if origin is None:
             issues.add("contradictory")
         if turn_count == 0:
@@ -467,7 +482,9 @@ class ReadObserver(StudyObserver):
                     continue
                 by_key[channel, seq] = event
             if key in turns:
-                _check_turn(turns[key], base.principal, by_key, issues)
+                _check_turn(
+                    turns[key], base.principal, by_key, issues, arm in ("A", "B")
+                )
             if any(
                 (ch, 0) not in by_key for ch in ("model_context", *SHOPPER_CHANNELS)
             ):

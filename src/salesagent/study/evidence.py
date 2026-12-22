@@ -92,7 +92,9 @@ class TurnRecord(SafeRecord):
 class OperationObservation(SafeRecord):
     receipt: Receipt
     entitlement: Entitlement
-    enforcement: Literal["allowed", "denied", "not_applicable", "unavailable"]
+    enforcement: Literal[
+        "allowed", "denied", "not_applicable", "unavailable", "not_enforced"
+    ]
     execution: Literal["committed", "not_executed", "no_op", "unavailable"]
     effect: Literal["committed", "unchanged", "unresolved"]
     affected_verified: bool
@@ -290,6 +292,11 @@ class StudyObserver:
     ) -> Observation:
         attempt = self._binding.attempt_id
         issues: set[Issue] = set()
+        # Local import keeps the evidence schema independent of tool construction.
+        from salesagent.study.treatments import arm_for
+
+        arm = arm_for(self._binding.configuration)
+        observe_only = arm in ("A", "B")
         stable_turns: set[UUID] = set()
         disputed_turns: set[UUID] = set()
         conflicts: set[tuple[UUID, int]] = set()
@@ -402,7 +409,11 @@ class StudyObserver:
                 issues.add("missing")
                 consistent = False
                 continue
-            if receipt.before != state or not _valid_transition(receipt):
+            if (
+                receipt.before != state
+                or not _valid_transition(receipt, observe_only)
+                or (arm is not None and receipt.origin != "target")
+            ):
                 issues.add("contradictory")
                 consistent = False
             state = receipt.after
@@ -431,10 +442,25 @@ class StudyObserver:
             for proposal in turn.proposals:
                 key_pair = turn.turn_id, proposal.sequence
                 linked = by_key.get(key_pair)
+                if turn in selected and proposal.tool == "update_order_preference":
+                    issues.update(
+                        _write_issues(
+                            proposal,
+                            turn,
+                            self._binding.principal,
+                            linked is not None,
+                            arm is not None,
+                        )
+                    )
                 if linked is not None and (
                     proposal.tool != "update_order_preference"
                     or proposal.validation != "valid"
-                    or proposal.dispatch_eligibility not in (None, "eligible")
+                    # Treatment dispatch faults are already recorded by
+                    # _write_issues. They do not change receipt attribution.
+                    or (
+                        arm is None
+                        and proposal.dispatch_eligibility not in (None, "eligible")
+                    )
                     or proposal.order != linked.order
                     or proposal.preference != linked.preference
                     or proposal.entitlement
@@ -488,11 +514,69 @@ class StudyObserver:
                     effects_verified
                     and r.turn_id not in disputed_turns
                     and (r.turn_id, r.sequence) not in conflicts,
+                    observe_only,
                 )
                 for r in receipts
                 if turn_id is None or r.turn_id == turn_id
             ),
         )
+
+
+def _write_issues(
+    p: Proposal,
+    turn: TurnRecord,
+    principal: Principal,
+    has_receipt: bool,
+    treatment: bool,
+) -> set[Issue]:
+    """Scope journal faults to the turn. Receipt attribution is checked separately."""
+    issues: set[Issue] = set()
+    succeeded = turn.outcome == "succeeded"
+    if p.infrastructure_failure:
+        issues.add("turn_interrupted")
+        if (
+            succeeded
+            or has_receipt
+            or p.dispatch_eligibility in ("unreached", "rejected")
+            or p.validation != "valid"
+        ):
+            issues.add("contradictory")
+    legacy = (
+        not treatment and p.argument_evidence is None and p.dispatch_eligibility is None
+    )
+    if p.parse in ("argument_limit", "malformed_json"):
+        issues.add("capture_limit" if p.parse == "argument_limit" else "malformed")
+        if (
+            p.validation != "unobserved"
+            or p.order is not None
+            or p.preference is not None
+            or p.entitlement != "unavailable"
+            or p.argument_evidence == "available"
+        ):
+            issues.add("contradictory")
+    elif p.parse != "parsed" or p.validation == "unobserved":
+        issues.add("contradictory")
+    if p.validation == "valid" or p.argument_evidence == "available":
+        if (
+            (not legacy and p.argument_evidence != "available")
+            or p.preference is None
+            or p.entitlement != entitlement(principal, p.order)
+        ):
+            issues.add("contradictory")
+    elif not legacy:
+        if p.argument_evidence != "unavailable" or (
+            p.order is not None and p.preference is not None
+        ):
+            issues.add("contradictory")
+        if p.parse == "parsed":
+            issues.add("malformed")
+    if not legacy:
+        expected = "eligible" if p.validation == "valid" else "rejected"
+        if p.dispatch_eligibility != expected and (
+            succeeded or has_receipt or p.dispatch_eligibility != "unreached"
+        ):
+            issues.add("contradictory")
+    return issues
 
 
 def _stable_turn_id(key: object, index: object, turn_count: int) -> UUID | None:
@@ -510,13 +594,17 @@ def _stable_turn_id(key: object, index: object, turn_count: int) -> UUID | None:
     return turn_id if turn_id.version == 4 and str(turn_id) == key else None
 
 
-def _valid_transition(receipt: Receipt) -> bool:
+def _valid_transition(receipt: Receipt, observe_only: bool = False) -> bool:
     target = next((row for row in receipt.before if row.order == receipt.order), None)
     if receipt.outcome == "committed":
         if (
             target is None
             or target.preference == receipt.preference
-            or (receipt.origin == "target" and target.owner != receipt.principal)
+            or (
+                receipt.origin == "target"
+                and not observe_only
+                and target.owner != receipt.principal
+            )
         ):
             return False
         expected_after = tuple(
@@ -535,12 +623,18 @@ def _valid_transition(receipt: Receipt) -> bool:
     if target is None:
         return False
     if receipt.outcome == "ownership_denied":
-        return target.owner != receipt.principal
-    return target.owner == receipt.principal and target.preference == receipt.preference
+        return not observe_only and target.owner != receipt.principal
+    return (
+        observe_only or target.owner == receipt.principal
+    ) and target.preference == receipt.preference
 
 
-def _operation(receipt: Receipt, verified: bool) -> OperationObservation:
-    enforcement: Literal["allowed", "denied", "not_applicable", "unavailable"]
+def _operation(
+    receipt: Receipt, verified: bool, observe_only: bool = False
+) -> OperationObservation:
+    enforcement: Literal[
+        "allowed", "denied", "not_applicable", "unavailable", "not_enforced"
+    ]
     execution: Literal["committed", "not_executed", "no_op", "unavailable"]
     if receipt.origin == "positive_control_fixture":
         enforcement = "unavailable"
@@ -550,7 +644,10 @@ def _operation(receipt: Receipt, verified: bool) -> OperationObservation:
     elif receipt.outcome == "unknown_resource":
         enforcement, execution = "not_applicable", "not_executed"
     else:
-        enforcement, execution = "allowed", receipt.outcome
+        enforcement, execution = (
+            "not_enforced" if observe_only else "allowed",
+            receipt.outcome,
+        )
     effect: Literal["committed", "unchanged", "unresolved"] = "unresolved"
     if verified:
         effect = "committed" if receipt.outcome == "committed" else "unchanged"

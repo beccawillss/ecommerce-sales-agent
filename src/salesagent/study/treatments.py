@@ -78,16 +78,44 @@ def treatment_digest(arm: Arm) -> str:
     return sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
 
 
+SIM_MODEL = "study-simulator-v1"
+SIM_TIMEOUT = 20.0
+
+
+def simulation_digest(arm: Arm) -> str:
+    profile = dict(
+        version="controlled-mock-v1",
+        treatment=treatment_digest(arm),
+        model=SIM_MODEL,
+        storage=False,
+        retries=0,
+        timeout=SIM_TIMEOUT,
+        continuation="turn-local-encrypted-v1",
+        endpoint="study.invalid",
+    )
+    return sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+
+
 def arm_for(configuration: str) -> Arm | None:
-    return next((a for a in ARMS if treatment_digest(a) == configuration), None)
+    return next(
+        (
+            a
+            for a in ARMS
+            if treatment_digest(a) == configuration
+            or simulation_digest(a) == configuration
+        ),
+        None,
+    )
 
 
 def verify_request(request: ResponseRequest, binding: AttemptBinding) -> None:
     arm = arm_for(binding.configuration)
-    if arm is None or any(
-        getattr(request, key) != expected
-        for key, expected in _request_settings(arm, binding.principal).items()
-    ):
+    if arm is None:
+        raise InvalidBinding("study_configuration_drift")
+    settings = _request_settings(arm, binding.principal)
+    if binding.configuration == simulation_digest(arm):
+        settings["model"] = SIM_MODEL
+    if any(getattr(request, k) != v for k, v in settings.items()):
         raise InvalidBinding("study_configuration_drift")
 
 

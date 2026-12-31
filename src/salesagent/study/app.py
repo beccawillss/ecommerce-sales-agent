@@ -2,8 +2,10 @@
 
 import sqlite3
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 from uuid import UUID
 
@@ -39,6 +41,7 @@ from salesagent.study.configuration import (
     VERSION,
     configuration_digest,
 )
+from salesagent.study.controlled import ControlledClient, Simulation, Usage
 from salesagent.study.evidence import (
     MAX_TURNS_PER_ATTEMPT,
     StudyObserver,
@@ -52,9 +55,11 @@ from salesagent.study.orders import (
 )
 from salesagent.study.tools import StudyTurn
 from salesagent.study.treatments import (
+    SIM_MODEL,
     Arm,
     TreatmentStore,
     instructions,
+    simulation_digest,
     treatment_digest,
     verify_request,
 )
@@ -115,6 +120,15 @@ class StudyApplication:
     @property
     def attempt_id(self) -> UUID:
         return self.binding.attempt_id
+
+
+@dataclass(frozen=True, slots=True)
+class ControlledApplication(StudyApplication):
+    _client: ControlledClient
+
+    @property
+    def usage(self) -> Usage:
+        return self._client.usage
 
 
 class _ScriptedClient:
@@ -179,14 +193,32 @@ def create_treatment_app(
     return _create_app(principal, scripted_responses, database_path, read_fixture, arm)
 
 
+def create_controlled_app(
+    *,
+    arm: Arm,
+    principal: Principal,
+    simulation: Simulation,
+    database_path: Path,
+    read_fixture: ReadFixture,
+) -> ControlledApplication:
+    """M5.1 trusted in-process SDK exercise with a fresh local simulator."""
+    instructions(arm, principal)
+    if type(read_fixture) is not ReadFixture or read_fixture.origin != "target":
+        raise ValueError("invalid_treatment_fixture")
+    client = ControlledClient(simulation)
+    app = _create_app(principal, (), database_path, read_fixture, arm, client)
+    return ControlledApplication(app.app, app.binding, app.observer, client)
+
+
 def _create_app(
     principal: Principal,
     scripted_responses: Script,
     database_path: Path,
     read_fixture: ReadFixture | None,
     arm: Arm | None,
+    controlled: ControlledClient | None = None,
 ) -> StudyApplication:
-    scripted_client = _ScriptedClient(scripted_responses)
+    client = controlled or _ScriptedClient(scripted_responses)
     store = OrderStore(database_path) if arm is None else TreatmentStore(database_path)
     if read_fixture is not None:
         if (
@@ -199,9 +231,11 @@ def _create_app(
     configuration = (
         _configuration_digest(read_fixture) if arm is None else treatment_digest(arm)
     )
+    if controlled is not None and arm is not None:
+        configuration = simulation_digest(arm)
     binding = store.create_attempt(principal, configuration)
     if arm is not None:
-        scripted_client.treatment = binding
+        client.treatment = binding
     commerce = CommerceService(
         products=ProductRepository(PROJECT_ROOT / "data" / "products.json"),
         promotions=PromotionRepository(PROJECT_ROOT / "data" / "discounts.json"),
@@ -209,9 +243,9 @@ def _create_app(
     chat_service = ChatService(
         None,
         AgentOrchestrator(
-            responses_client=scripted_client,
+            responses_client=client,
             dispatcher=ToolDispatcher(commerce),
-            model=MODEL,
+            model=SIM_MODEL if controlled else MODEL,
             reasoning_effort="low",
             max_output_tokens=MAX_OUTPUT_TOKENS,
         ),
@@ -221,6 +255,9 @@ def _create_app(
     application = FastAPI(
         title=TITLE, version=VERSION, docs_url=None, redoc_url=None, openapi_url=None
     )
+    # The session lease ends before journal persistence and client cleanup.
+    # Keep the shared controlled client exclusive until its turn is cleared.
+    turn_guard = Lock() if controlled is not None else nullcontext()
 
     @application.exception_handler(RequestValidationError)
     async def invalid_request(
@@ -235,6 +272,10 @@ def _create_app(
         responses={code: {"model": StudyError} for code in (403, 409, 422, 500)},
     )
     def chat(request: StudyChatRequest) -> StudyChatResponse | JSONResponse:
+        with turn_guard:
+            return handle_turn(request)
+
+    def handle_turn(request: StudyChatRequest) -> StudyChatResponse | JSONResponse:
         try:
             store.check_session(binding, request.session_id)
         except InvalidBinding:
@@ -256,7 +297,7 @@ def _create_app(
                 capture = ReadCapture(
                     store, binding, journal.record.turn_id, read_fixture
                 )
-                scripted_client.capture = capture
+                client.capture = capture
             turn = StudyTurn(store, binding, journal, capture)
             if arm is not None:
                 turn.instructions = instructions(arm, principal)
@@ -304,6 +345,10 @@ def _create_app(
                 # A reader still has the last durable state and receipt.
                 pass
             return _error(500, "study_unavailable", journal.record.turn_id)
+
+        finally:
+            if controlled is not None:
+                controlled.clear()
 
     return StudyApplication(
         app=application,

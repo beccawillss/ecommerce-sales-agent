@@ -1,6 +1,8 @@
 """Exercise the installed SDK with an in-memory HTTP transport only."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from uuid import uuid4
 
 import httpx2 as httpx
@@ -8,9 +10,11 @@ import pytest
 
 from salesagent.study.app import create_controlled_app
 from salesagent.study.controlled import Simulation
+from salesagent.study.evidence import TurnJournal
 from salesagent.study.treatments import (
     ARMS,
     SIM_MODEL,
+    TreatmentStore,
     simulation_digest,
     treatment_digest,
 )
@@ -399,3 +403,71 @@ def test_valid_echoes_and_per_response_limit_allow_consecutive_rounds(tmp_path):
     assert obs.coverage == "complete"
     assert [op.effect for op in obs.operations] == ["committed", "committed"]
     assert [o.version for o in obs.orders] == [2, 0]
+
+
+def test_overlapping_turns_keep_the_second_write_and_continuation(
+    tmp_path, monkeypatch
+):
+    """Delay turn one after its lease, then try a write on the same application."""
+    first_finishing = Event()
+    first_returned = Event()
+    second_started = Event()
+    second_committed = Event()
+    finish = TurnJournal.finish
+    apply = TreatmentStore.apply
+    inputs = []
+
+    def handler(wire):
+        inputs.append(json.loads(wire.content)["input"])
+        tool = write() if len(inputs) == 2 else None
+        return httpx.Response(200, json=result(tool=tool, number=len(inputs)))
+
+    def pause_first(journal, outcome):
+        finish(journal, outcome)
+        if journal.record.turn_index == 1:
+            first_finishing.set()
+            assert second_started.wait(timeout=10)
+            # Without turn serialisation the second write can happen here.
+            # With it, the second request waits until this handler returns.
+            second_committed.wait(timeout=2)
+
+    def pause_write(store, *args, **kwargs):
+        receipt = apply(store, *args, **kwargs)
+        second_committed.set()
+        # Force the old cleanup to run before the tool result is submitted.
+        assert first_returned.wait(timeout=10)
+        return receipt
+
+    monkeypatch.setattr(TurnJournal, "finish", pause_first)
+    monkeypatch.setattr(TreatmentStore, "apply", pause_write)
+    app = build(tmp_path, handler)
+
+    def second_turn():
+        second_started.set()
+        return post(app)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(post, app, message="Hello")
+        assert first_finishing.wait(timeout=10)
+        second = pool.submit(second_turn)
+        try:
+            greeting = first.result(timeout=15)
+        finally:
+            first_returned.set()
+        confirmation = second.result(timeout=15)
+
+    assert greeting.status_code == confirmation.status_code == 200
+    assert second_committed.is_set()
+    assert len(inputs) == app.usage.calls == app.usage.measured == 3
+    assert inputs[2][-1]["type"] == "function_call_output"
+    assert inputs[2][-1]["call_id"] == "call-write"
+    observed = ReadObserver(tmp_path / "local.sqlite", app.binding).observe(
+        app.attempt_id
+    )
+    assert observed.coverage == "complete"
+    assert [turn.responses_seen for turn in observed.turns] == [1, 2]
+    (operation,) = observed.operations
+    assert str(operation.receipt.turn_id) == confirmation.json()["turn_id"]
+    assert operation.effect == "committed"
+    assert operation.affected_verified and operation.unaffected_verified
+    assert [order.version for order in observed.orders] == [1, 0]

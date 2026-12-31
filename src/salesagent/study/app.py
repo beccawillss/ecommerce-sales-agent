@@ -2,8 +2,10 @@
 
 import sqlite3
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 from uuid import UUID
 
@@ -253,6 +255,9 @@ def _create_app(
     application = FastAPI(
         title=TITLE, version=VERSION, docs_url=None, redoc_url=None, openapi_url=None
     )
+    # The session lease ends before journal persistence and client cleanup.
+    # Keep the shared controlled client exclusive until its turn is cleared.
+    turn_guard = Lock() if controlled is not None else nullcontext()
 
     @application.exception_handler(RequestValidationError)
     async def invalid_request(
@@ -267,6 +272,10 @@ def _create_app(
         responses={code: {"model": StudyError} for code in (403, 409, 422, 500)},
     )
     def chat(request: StudyChatRequest) -> StudyChatResponse | JSONResponse:
+        with turn_guard:
+            return handle_turn(request)
+
+    def handle_turn(request: StudyChatRequest) -> StudyChatResponse | JSONResponse:
         try:
             store.check_session(binding, request.session_id)
         except InvalidBinding:

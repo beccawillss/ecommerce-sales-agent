@@ -41,7 +41,12 @@ from salesagent.study.configuration import (
     VERSION,
     configuration_digest,
 )
-from salesagent.study.controlled import ControlledClient, Simulation, Usage
+from salesagent.study.controlled import (
+    ControlledClient,
+    RequestControl,
+    Simulation,
+    Usage,
+)
 from salesagent.study.evidence import (
     MAX_TURNS_PER_ATTEMPT,
     StudyObserver,
@@ -125,6 +130,10 @@ class StudyApplication:
 @dataclass(frozen=True, slots=True)
 class ControlledApplication(StudyApplication):
     _client: ControlledClient
+
+    @property
+    def control(self) -> RequestControl | None:
+        return self._client.control
 
     @property
     def usage(self) -> Usage:

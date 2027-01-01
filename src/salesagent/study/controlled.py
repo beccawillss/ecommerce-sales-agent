@@ -5,10 +5,14 @@ import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Protocol, cast
+from uuid import UUID
 
 import httpx2 as httpx
 from openai import OpenAI
+from openai.types.responses.response_create_params import (
+    ResponseCreateParamsNonStreaming,
+)
 from openai.types.responses.response_input_param import ResponseInputParam
 from openai.types.responses.response_text_config_param import ResponseTextConfigParam
 from openai.types.responses.tool_param import ToolParam
@@ -36,11 +40,30 @@ from salesagent.study.visibility import ReadCapture
 type Simulator = Callable[[httpx.Request], httpx.Response]
 
 
+class RequestControl(Protocol):
+    """Trusted local operator. Refuse by raising before delivery or tool use."""
+
+    def reserve(
+        self,
+        *,
+        attempt: UUID,
+        session: UUID,
+        principal: str,
+        configuration: str,
+        model: str,
+        input_bytes: int,
+        output_limit: int,
+    ) -> None: ...
+
+    def settle(self, incoming: int, outgoing: int, /) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class Simulation:
     """One trusted mock handler per attempt. No credentials or endpoint options."""
 
     respond: Simulator = field(repr=False)
+    control: RequestControl | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not callable(self.respond):
@@ -70,6 +93,15 @@ def _check_metadata(wire: httpx.Request, reply: httpx.Response) -> None:
     """Check the original JSON before the SDK can fill defaults or coerce types."""
     body = reply.json(object_pairs_hook=_unique_fields)
     if not isinstance(body, dict) or body.get("object") != "response":
+        raise ValueError
+    # Disabling response storage does not rule out a separate prompt cache.
+    # This synchronous simulator authorises neither a cache policy nor a TTL.
+    background = body.get("background")
+    if (
+        body.get("prompt_cache_retention") is not None
+        or body.get("prompt_cache_options") is not None
+        or (background is not None and background is not False)
+    ):
         raise ValueError
     request = json.loads(wire.content)
     # A simulator may omit setting echoes. Check declared values against what
@@ -203,6 +235,10 @@ class ControlledClient:
         self._failed = False
         self.clear()
 
+    @property
+    def control(self) -> RequestControl | None:
+        return self._simulation.control
+
     def clear(self) -> None:
         self._ids: set[str] = set()
         self._prior: str | None = None
@@ -274,6 +310,7 @@ class ControlledClient:
         ):
             raise InvalidBinding("unsafe_simulation_environment")
         submitted = False
+        control = self.control
 
         def submit(wire: httpx.Request) -> httpx.Response:
             nonlocal submitted
@@ -283,6 +320,23 @@ class ControlledClient:
                 or str(wire.url) != "https://study.invalid/v1/responses"
             ):
                 raise ValueError
+            if control is not None:
+                # Check the actual SDK payload, including replay and storage.
+                # Do not give the external meter any content or credentials.
+                payload = json.loads(wire.content, object_pairs_hook=_unique_fields)
+                if json.dumps(payload, sort_keys=True) != json.dumps(
+                    expected, sort_keys=True
+                ):
+                    raise ValueError
+                control.reserve(
+                    attempt=binding.attempt_id,
+                    session=binding.session_id,
+                    principal=binding.principal,
+                    configuration=binding.configuration,
+                    model=SIM_MODEL,
+                    input_bytes=len(wire.content),
+                    output_limit=request.max_output_tokens,
+                )
             submitted = True
             old = self.usage
             self.usage = Usage(
@@ -313,7 +367,7 @@ class ControlledClient:
                     max_retries=0,
                     timeout=SIM_TIMEOUT,
                 )
-                response: Any = client.responses.create(
+                expected = ResponseCreateParamsNonStreaming(
                     model=SIM_MODEL,
                     instructions=request.instructions,
                     input=cast(ResponseInputParam, inputs),
@@ -326,6 +380,7 @@ class ControlledClient:
                     store=False,
                     include=["reasoning.encrypted_content"],
                 )
+                response: Any = client.responses.create(**expected)
             if not submitted:
                 raise ValueError
             result = _validate(response, request)
@@ -340,6 +395,8 @@ class ControlledClient:
                 self._prior = result.response_id
             else:
                 self.clear()
+            if control is not None:
+                control.settle(result.usage.input_tokens, result.usage.output_tokens)
             self._record(result.usage)
             self._failed = False
             return result
